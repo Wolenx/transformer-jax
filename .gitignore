@@ -1,0 +1,25 @@
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+
+# for old
+main.py
+
+tests/__pycache__/*.pyc
+src/__pycache__/*.pyc
+# Virtual environments
+.venv/
+env/
+
+
+# Local JSON config file(s)
+#config.json
+# Or uncomment the line below to ignore ALL .json files:
+ *.json
+
+# LaTeX build artifacts (keeps your .tex source and final .pdf)
+math/src/*.aux
+math/src/*.log
+math/src/*.out
+math/src/*.toc
+math/src/*.synctex.gz

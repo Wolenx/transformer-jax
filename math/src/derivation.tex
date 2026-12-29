@@ -1,0 +1,250 @@
+\documentclass[11pt, a4paper]{article}
+
+\usepackage[a4paper, margin=2.2cm]{geometry}
+\usepackage{fontspec}
+\usepackage[english, bidi=basic, provide=*]{babel}
+\babelprovide[import, onchar=ids fonts]{english}
+\babelfont{rm}{Noto Sans}
+\usepackage{amsmath, amssymb, amsthm}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage[colorlinks=true, linkcolor=blue!60!black, urlcolor=blue!60!black]{hyperref}
+
+\definecolor{accent}{RGB}{30, 64, 120}
+
+\title{\textbf{\color{accent}Analytical VJP Derivations for a Modern Transformer}\\
+\large GQA, QK-Norm, RoPE, Soft-Capped Attention, Pre-RMSNorm, and SwiGLU}
+\author{Hand-Derived Calculations (Transcribed for Repository Documentation)}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This document presents the complete analytical Fr\'echet differentials and adjoints (Vector-Jacobian Products, VJPs) for every primitive and architectural block in the \texttt{Transformer\_QGA\_SwiGLU} implementation. All inner products use the standard Frobenius convention $\langle M, N \rangle = \mathrm{Tr}(N^\top M)$ (or $N^\top M$ for vectors), so the adjoint $A^*$ of a linear map $A$ satisfies $\langle A(H), Y \rangle = \langle H, A^*(Y) \rangle$.
+\end{abstract}
+
+\tableofcontents
+\vspace{1em}
+\hrule
+\vspace{1em}
+
+% ==============================================================================
+\section{Notation and Preliminaries}
+% ==============================================================================
+
+\begin{itemize}
+    \item $M$: sequence length (number of tokens).
+    \item $D$: model / residual stream dimension (\texttt{input\_dim}).
+    \item $d$: per-head hidden dimension (even, for pairwise RoPE rotations).
+    \item $H_q, H_{kv}$: number of query heads and key/value heads ($H_{kv} \mid H_q$), with group size $r = H_q / H_{kv}$.
+    \item $d_p$: SwiGLU MLP hidden dimension (\texttt{MLP\_hidden\_dim}).
+    \item $\odot$: elementwise (Hadamard) product.
+    \item $\langle M, N \rangle = \mathrm{Tr}(N^\top M)$: Frobenius inner product.
+\end{itemize}
+
+\paragraph{Broadcast Adjoint Rule.}
+Let $f_1, \dots, f_n : E \to F$ and $g : E \to F^n$ be defined by $g(x) = (f_1(x), \dots, f_n(x))$. Then for $h_x \in E$ and $y = (y_1, \dots, y_n) \in F^n$:
+\[
+\langle \mathrm{d}g(x)(h_x), y \rangle
+= \sum_{i=1}^{n} \langle \mathrm{d}f_i(x)(h_x), y_i \rangle
+= \sum_{i=1}^{n} \langle h_x, \mathrm{d}f_i(x)^*(y_i) \rangle
+= \left\langle h_x, \sum_{i=1}^{n} \mathrm{d}f_i(x)^*(y_i) \right\rangle.
+\]
+Hence:
+\begin{equation}
+\mathrm{d}g(x)^*(y) = \sum_{i=1}^{n} \mathrm{d}f_i(x)^*(y_i).
+\end{equation}
+This rule justifies summing gradients whenever a parameter or activation (such as $X$, $W_k$, $W_v$, or $g_k$ in GQA) is shared across multiple heads or residual branches.
+
+% ==============================================================================
+\section{SwiGLU Block}
+% ==============================================================================
+
+\subsection{Activation Identities}
+For $\sigma(x) = \frac{1}{1 + e^{-x}}$ and $\mathrm{SiLU}(x) = x \sigma(x)$, the derivative is:
+\begin{align}
+\mathrm{SiLU}'(x)
+&= \sigma(x) + x \sigma'(x)
+ = \sigma(x) + x \frac{e^{-x}}{(1 + e^{-x})^2} \nonumber \\
+&= \sigma(x) + x \sigma(x)(1 - \sigma(x))
+ = \mathrm{SiLU}(x) + \sigma(x)\bigl(1 - \mathrm{SiLU}(x)\bigr).
+\end{align}
+Elementwise on a vector $X$: $\mathrm{d}(\mathrm{SiLU})(X)(H) = \mathrm{SiLU}'(X) \odot H$.
+
+\subsection{Column Convention ($Wx$)}
+Let $f : \mathbb{R}^n \times \mathcal{M}_{d_p, n}^2 \times \mathcal{M}_{n, d_p} \to \mathbb{R}^n$ be defined by
+\[
+f(x, W_u, W_g, W_d) = W_d \bigl(\mathrm{SiLU}(W_g x) \odot (W_u x)\bigr).
+\]
+Its differential at $(x, W_u, W_g, W_d)$ applied to $(h_x, h_u, h_g, h_d)$ is:
+\begin{align*}
+\mathrm{d}f(h_x, h_u, h_g, h_d)
+&= W_d \bigl[\mathrm{SiLU}(W_g x) \odot (W_u h_x) + \mathrm{SiLU}'(W_g x) \odot (W_u x) \odot (W_g h_x)\bigr] \\
+&\quad + W_d \bigl(\mathrm{SiLU}'(W_g x) \odot (W_u x) \odot (h_g x)\bigr) \\
+&\quad + W_d \bigl(\mathrm{SiLU}(W_g x) \odot (h_u x)\bigr) \\
+&\quad + h_d \bigl(\mathrm{SiLU}(W_g x) \odot (W_u x)\bigr).
+\end{align*}
+Using $\langle A(H), y \rangle = \mathrm{Tr}(y^\top A(H))$, the adjoint components are:
+\begin{align}
+A^*_{W_g}(y) &= \bigl((W_u x) \odot \mathrm{SiLU}'(W_g x) \odot (W_d^\top y)\bigr) x^\top, \\
+A^*_{W_u}(y) &= \bigl(\mathrm{SiLU}(W_g x) \odot (W_d^\top y)\bigr) x^\top, \\
+A^*_{W_d}(y) &= y \bigl(\mathrm{SiLU}(W_g x) \odot (W_u x)\bigr)^\top, \\
+A^*_{x}(y)   &= W_u^\top \bigl(\mathrm{SiLU}(W_g x) \odot (W_d^\top y)\bigr)
+              + W_g^\top \bigl((W_u x) \odot \mathrm{SiLU}'(W_g x) \odot (W_d^\top y)\bigr).
+\end{align}
+
+\subsection{Row Convention ($xW$ — Used in Code)}
+In row-major convention, $f : \mathbb{R}^n \times \mathcal{M}_{n, d_p}^2 \times \mathcal{M}_{d_p, n} \to \mathbb{R}^n$ is given by:
+\[
+f(x, W_{\mathrm{up}}, W_{\mathrm{gate}}, W_{\mathrm{down}})
+= \bigl(\mathrm{SiLU}(x W_{\mathrm{gate}}) \odot (x W_{\mathrm{up}})\bigr) W_{\mathrm{down}}.
+\]
+Let $x_g = x W_{\mathrm{gate}}$ and $x_u = x W_{\mathrm{up}}$. The differential is:
+\begin{align*}
+\mathrm{d}f(h_x, h_u, h_g, h_d)
+&= \bigl(\mathrm{SiLU}(x_g) \odot x_u\bigr) h_d \\
+&\quad + \bigl(\mathrm{SiLU}'(x_g) \odot (x h_g) \odot x_u\bigr) W_{\mathrm{down}} \\
+&\quad + \bigl(\mathrm{SiLU}(x_g) \odot (x h_u)\bigr) W_{\mathrm{down}} \\
+&\quad + \bigl[\mathrm{SiLU}'(x_g) \odot (h_x W_{\mathrm{gate}}) \odot x_u + \mathrm{SiLU}(x_g) \odot (h_x W_{\mathrm{up}})\bigr] W_{\mathrm{down}}.
+\end{align*}
+With $u = y W_{\mathrm{down}}^\top$, the adjoint (VJP) components implemented in \texttt{VJPSwiGLU} are:
+\begin{align}
+A^*_{W_{\mathrm{down}}}(y) &= \bigl(\mathrm{SiLU}(x_g) \odot x_u\bigr)^\top y, \\
+A^*_{W_{\mathrm{gate}}}(y) &= x^\top \bigl(u \odot \mathrm{SiLU}'(x_g) \odot x_u\bigr), \\
+A^*_{W_{\mathrm{up}}}(y)   &= x^\top \bigl(u \odot \mathrm{SiLU}(x_g)\bigr), \\
+A^*_{x}(y)                 &= \bigl(u \odot \mathrm{SiLU}'(x_g) \odot x_u\bigr) W_{\mathrm{gate}}^\top
+                            + \bigl(u \odot \mathrm{SiLU}(x_g)\bigr) W_{\mathrm{up}}^\top.
+\end{align}
+
+% ==============================================================================
+\section{RMSNorm}
+% ==============================================================================
+
+Let $f : \mathbb{R}^p \times \mathbb{R}^p \to \mathbb{R}^p$ be defined by
+\[
+f(x, g) = g \odot \frac{x}{r(x)}, \qquad r(x) = \sqrt{\frac{1}{p} \|x\|_2^2 + \varepsilon}, \quad \varepsilon = 10^{-6}.
+\]
+Note that for a small perturbation $h_x$:
+\[
+\frac{1}{\sqrt{\frac{1}{p}\langle x + h_x, x + h_x \rangle + \varepsilon}}
+\approx \frac{1}{r(x) + \frac{\langle x, h_x \rangle}{p\,r(x)}}
+\approx \frac{1}{r(x)} \left(1 - \frac{\langle x, h_x \rangle}{p\,r(x)^2}\right).
+\]
+Hence the differential is:
+\begin{equation}
+\mathrm{d}f(x, g)(h_x, h_g)
+= h_g \odot \frac{x}{r(x)}
++ g \odot \frac{h_x}{r(x)}
+- g \odot \frac{x\,\langle x, h_x \rangle}{p\,r(x)^3}.
+\end{equation}
+Setting $\bar{x} = x / r(x)$, the adjoint $\mathrm{d}f(x, g)^*(y) = (A^*_x(y), A^*_g(y))$ implemented in \texttt{VJPRMSNorm} is:
+\begin{align}
+A^*_g(y) &= y \odot \bar{x}, \\
+A^*_x(y) &= \frac{g \odot y}{r(x)} - \frac{\langle g, A^*_g(y) \rangle}{p\,r(x)}\,\bar{x}
+          = \frac{g \odot y}{r(x)} - \frac{\langle g \odot x, y \rangle}{p\,r(x)^3}\,x.
+\end{align}
+
+% ==============================================================================
+\section{Softmax and RoPE}
+% ==============================================================================
+
+\subsection{Softmax}
+For $s : \mathbb{R}^M \to \mathbb{R}^M$, $s(x) = \frac{e^x}{\|e^x\|_1}$, let $a = s(x)$. Expanding to first order:
+\[
+\frac{e^{x + h_x}}{\|e^{x + h_x}\|_1}
+\approx \frac{e^x (1 + h_x)}{\langle e^x, 1 \rangle + \langle e^x, h_x \rangle}
+\approx a + a \odot h_x - a \langle a, h_x \rangle.
+\]
+Thus:
+\begin{equation}
+\mathrm{d}s(x)(h_x) = a \odot h_x - a \langle a, h_x \rangle.
+\end{equation}
+Because the Jacobian $\mathrm{diag}(a) - a a^\top$ is symmetric, Softmax is self-adjoint:
+\begin{equation}
+\mathrm{d}s(x)^*(y) = a \odot \bigl(y - \langle a, y \rangle\bigr).
+\end{equation}
+For row-wise Softmax on a matrix $L \in \mathcal{M}_{M, M}$, this formula is applied independently to each row.
+
+\subsection{Rotary Position Embeddings (RoPE)}
+For even head dimension $d$ and frequencies $\omega_r = \theta_{\text{base}}^{-2r/d}$ ($r = 0, \dots, \frac{d}{2}-1$), token position $m$ applies a block-diagonal orthogonal rotation $R_m \in \mathrm{SO}(d)$:
+\[
+R_m = \bigoplus_{r=0}^{d/2 - 1}
+\begin{pmatrix}
+\cos(m\omega_r) & -\sin(m\omega_r) \\
+\sin(m\omega_r) & \cos(m\omega_r)
+\end{pmatrix}.
+\]
+Since $R_m$ is orthogonal ($R_m^\top = R_m^{-1}$), its VJP simply applies the opposite angle $-m\omega_r$ (negating the sine entries).
+
+% ==============================================================================
+\section{Single-Head Attention (Row Convention $XW$)}
+% ==============================================================================
+
+Given input $X \in \mathcal{M}_{M, D}$, projection matrices $W_q, W_k, W_v \in \mathcal{M}_{D, d}$, $W_o \in \mathcal{M}_{d, D}$, norm gains $g_q, g_k \in \mathbb{R}^d$, mask $\Omega \in \mathcal{M}_{M, M}$, and soft-cap parameter $c > 0$:
+\begin{align*}
+\tilde{Q}_0 &= X W_q, & \tilde{K}_0 &= X W_k, & V &= X W_v, \\
+[\tilde{Q}]_m &= \mathrm{RMSNorm}([\tilde{Q}_0]_m, g_q), & [\tilde{K}]_m &= \mathrm{RMSNorm}([\tilde{K}_0]_m, g_k), \\
+[Q]_m &= R_m [\tilde{Q}]_m, & [K]_m &= R_m [\tilde{K}]_m, \\
+S &= \frac{1}{\sqrt{d}} Q K^\top, & L &= c \tanh\!\left(\frac{S}{c}\right) + \Omega, \\
+A &= \mathrm{Softmax}_{\mathrm{row}}(L), & Z &= A V, & Y &= Z W_o.
+\end{align*}
+
+\subsection{Backward Pass (Adjoint Steps)}
+Given upstream gradient $h_Y \in \mathcal{M}_{M, D}$, we apply the adjoint of each step in reverse order:
+\begin{align*}
+h_{W_o} &= Z^\top h_Y, & h_Z &= h_Y W_o^\top, \\
+h_V     &= A^\top h_Z, & h_{W_v} &= X^\top h_V, & h_{X}^{(1)} &= h_V W_v^\top, \\
+h_A     &= h_Z V^\top, & h_L &= \mathrm{VJPSoftmax}_{\mathrm{row}}(A, h_A), \\
+h_S     &= h_L \odot \bigl(1 - \tanh^2(S/c)\bigr), \\
+h_Q     &= \frac{1}{\sqrt{d}} h_S K, & h_K &= \frac{1}{\sqrt{d}} h_S^\top Q, \\
+h_{\tilde{Q}} &= \mathrm{VJPRoPE}(h_Q), & h_{\tilde{K}} &= \mathrm{VJPRoPE}(h_K), \\
+(h_{\tilde{Q}_0}, h_{g_q}) &= \mathrm{VJPRMSNorm}(\tilde{Q}_0, g_q, h_{\tilde{Q}}), &
+(h_{\tilde{K}_0}, h_{g_k}) &= \mathrm{VJPRMSNorm}(\tilde{K}_0, g_k, h_{\tilde{K}}), \\
+h_{W_q} &= X^\top h_{\tilde{Q}_0}, & h_{W_k} &= X^\top h_{\tilde{K}_0}, \\
+h_{X}^{(2)} &= h_{\tilde{Q}_0} W_q^\top, & h_{X}^{(3)} &= h_{\tilde{K}_0} W_k^\top.
+\end{align*}
+By the broadcast adjoint rule, the total input gradient is:
+\begin{equation}
+h_X = h_X^{(1)} + h_X^{(2)} + h_X^{(3)}.
+\end{equation}
+*(Note: No explicit mask is needed on $h_S$ because entries where $\Omega_{ij} = -\infty$ already have $A_{ij} = 0$, so $\mathrm{VJPSoftmax}$ automatically zeroes out their gradients.)*
+
+% ==============================================================================
+\section{Multi-Head Grouped-Query Attention (GQA) Transformer Block}
+% ==============================================================================
+
+For $h \in \{0, \dots, H_q - 1\}$, let $k(h) = \lfloor h / r \rfloor \in \{0, \dots, H_{kv} - 1\}$ index the shared KV head for query head $h$, where $r = H_q / H_{kv}$.
+
+\subsection{Forward Block Equations}
+With pre-RMSNorm gains $g_{\mathrm{att}}, g_{\mathrm{mlp}} \in \mathbb{R}^D$:
+\begin{align}
+\bar{X}_{\mathrm{att}} &= \mathrm{RMSNorm}_{\mathrm{row}}(X, g_{\mathrm{att}}), \\
+U &= X + \sum_{h=0}^{H_q - 1} \mathrm{AttentionHead}\!\left(\bar{X}_{\mathrm{att}}, W_q^{(h)}, W_k^{(k(h))}, W_v^{(k(h))}, W_o^{(h)}, g_q^{(h)}, g_k^{(k(h))}\right), \\
+\bar{U} &= \mathrm{RMSNorm}_{\mathrm{row}}(U, g_{\mathrm{mlp}}), \\
+Y &= U + \mathrm{SwiGLU}(\bar{U}, W_{\mathrm{up}}, W_{\mathrm{down}}, W_{\mathrm{gate}}).
+\end{align}
+
+\subsection{Backward Block Aggregation}
+Given the layer output gradient $h_Y \in \mathcal{M}_{M, D}$:
+\begin{enumerate}
+    \item Backpropagate through SwiGLU to obtain $(h_{\bar{U}}, h_{W_{\mathrm{up}}}, h_{W_{\mathrm{down}}}, h_{W_{\mathrm{gate}}})$.
+    \item Backpropagate through the MLP RMSNorm to obtain $(h_U^{\mathrm{mlp}}, h_{g_{\mathrm{mlp}}})$.
+    \item Because of the residual connections, the total gradient flowing into the attention sub-block comes from both $h_U^{\mathrm{mlp}}$ and $h_Y$. Applying the broadcast adjoint rule:
+    \begin{itemize}
+        \item Query-head gradients $h_{W_q}^{(h)}, h_{W_o}^{(h)}, h_{g_q}^{(h)}$ are summed over both upstream paths.
+        \item Shared KV-head gradients are additionally summed over all $r$ query heads sharing KV head $j$:
+        \[
+        h_{W_k}^{(j)} = \sum_{h : k(h) = j} h_{W_k,\mathrm{rep}}^{(h)}, \qquad
+        h_{W_v}^{(j)} = \sum_{h : k(h) = j} h_{W_v,\mathrm{rep}}^{(h)}, \qquad
+        h_{g_k}^{(j)} = \sum_{h : k(h) = j} h_{g_k,\mathrm{rep}}^{(h)}.
+        \]
+        \item The total gradient with respect to the block input $X$ sums the direct residual paths and the backpropagated attention RMSNorm paths:
+        \[
+        h_X = h_Y + h_U^{\mathrm{mlp}} + h_X^{\mathrm{att}, 1} + h_X^{\mathrm{att}, 2}.
+        \]
+    \end{itemize}
+\end{enumerate}
+
+\end{document}
