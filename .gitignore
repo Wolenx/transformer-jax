@@ -15,7 +15,7 @@ env/
 # Local JSON config file(s)
 #config.json
 # Or uncomment the line below to ignore ALL .json files:
- *.json
+*.json
 
 # LaTeX build artifacts (keeps your .tex source and final .pdf)
 math/src/*.aux

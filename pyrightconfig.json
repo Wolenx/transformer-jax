@@ -1,8 +1,0 @@
-{
-  "venvPath": "/home/hagop/Python-Proj/Dreamer/.gitignore/",
-  "venv": "env",
-  "typeCheckingMode": "basic",
-  "extraPaths": [
-    "/home/hagop/Python-Proj/Dreamer/.gitignore/env/lib/python3.14/site-packages"
-  ]
-}
